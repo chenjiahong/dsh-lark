@@ -33,6 +33,20 @@ const SLASH_COMMAND_API = '/open-apis/application/v7/app_slash_commands'
 const COT_API = '/open-apis/im/v1/message_cot'
 
 /**
+ * Per-request timeout for outbound REST calls, in milliseconds.
+ *
+ * Without one, the SDK leaves the shared HTTP instance at no timeout at all —
+ * its own option docs say a hung Feishu API then blocks the bot indefinitely.
+ * The failure that costs most is not a slow request but a wedged one: a stalled
+ * connection keeps the send pending forever, so no rejection ever reaches
+ * `reportSendFailure`, no fallback message is sent, and the bot goes silent
+ * while its WebSocket keeps receiving. That is indistinguishable from a dead
+ * channel until the process restarts, so the transport gets a deadline and
+ * turns a hang into a reportable failure.
+ */
+const REST_TIMEOUT_MS = 30_000
+
+/**
  * Narrow a resolved configuration to one carrying live credentials.
  * @param config - resolved plugin configuration.
  * @returns whether both credential fields are non-empty strings.
@@ -73,6 +87,10 @@ export function channelOptions(config: ChannelConfig, authorization: Authorizati
     policy,
     source: 'dsh-lark-channel',
     respectProxyEnv: true,
+    // Turns a wedged outbound call into a rejection the bridge can report,
+    // instead of a pending promise that silently swallows the whole chat's
+    // output for the rest of the process's life.
+    httpTimeoutMs: REST_TIMEOUT_MS,
   }
   // The transport batches by CHAT: messages arriving within its window are
   // merged into one, `{...last, content: joined}` — the LAST sender's name on
