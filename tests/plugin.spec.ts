@@ -3296,6 +3296,54 @@ describe('dsh-lark-channel', () => {
       await harness.dispose()
     })
 
+    it('mirrors a turn already running on the session a switch picked', async () => {
+      // The desktop window drives the same session, so a switch can name a
+      // session whose turn is ALREADY running and will emit no new message. The
+      // pick alone used to be enough: no binding meant `session/event` had no
+      // renderer, and the answer only ever appeared in the window that asked.
+      const { query } = createFakeSessionQuery([
+        {
+          id: 'lark-oc_chat_1',
+          cwd: process.cwd(),
+          createdAt: Date.now() - 7_200_000,
+          messages: [{ text: '这个聊天原来的对话', at: Date.now() - 7_000_000 }],
+        },
+        {
+          id: 'session-desktop',
+          cwd: process.cwd(),
+          createdAt: Date.now() - 3_600_000,
+          title: '桌面上的活',
+          messages: [{ text: '在桌面端点的那条', at: Date.now() - 600_000 }],
+        },
+      ])
+      const harness = await mountChannel({}, { sessionQuery: query })
+      // The desktop app's own agent for that session: live, but not published
+      // to this channel until the switch adopts it.
+      const live = harness.agents.declareLive('session-desktop')
+
+      await harness.fake.emitMessage(fakeMessage({ content: '/sessions' }))
+      await vi.waitFor(() => { expect(harness.fake.sent.some((m) => 'card' in m.input)).toBe(true) })
+      const card = (harness.fake.sent.at(-1)!.input as { card: object }).card
+      const row = cardControls(card)
+        .find((control) => (control.value as { session: string }).session === 'session-desktop')!
+      await harness.fake.emitCardAction(clickAction(row.value))
+
+      // The running turn's answer, emitted on the session the switch just picked.
+      // With the CoT renderer the answer is sent when the turn ends (the last
+      // committed message is the answer), exactly as a turn this chat started
+      // would be.
+      harness.ctx.emit('session/event', live.session, {
+        type: 'assistant/message',
+        data: { turn: 1, message: { content: [{ type: 'text', text: '桌面那条的回复' }] } },
+      })
+      harness.ctx.emit('session/event', live.session, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'completed' } },
+      })
+      await vi.waitFor(() => { expect(sentText(harness)).toContain('桌面那条的回复') })
+      await harness.dispose()
+    })
+
     it('leaves out the work an agent delegated to itself', async () => {
       // The picker was showing "你是代码仓库分析专家。请分析仓库…" rows: subagent
       // sessions, one turn each, that nobody was ever in.

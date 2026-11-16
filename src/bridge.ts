@@ -1247,6 +1247,37 @@ export function installBridge(
   }
 
   /**
+   * Point a conversation's output at the session a switch just picked.
+   *
+   * A switch only records the pick; the NEXT inbound message is what resolves it
+   * into an agent and a renderer. A turn already running on that session — one
+   * started from the desktop window, which drives the same session — is not that
+   * message, so without this its answer has no chat to reach and exists only in
+   * the window that asked for it. Attaching here is read-only: the turn keeps its
+   * writer, this channel only listens.
+   * @param subject - the conversation that just picked {@link sessionId}.
+   * @param sessionId - the session it now continues.
+   */
+  const mirrorSwitched = async (subject: ConversationSubject, sessionId: string): Promise<void> => {
+    if (bySession.has(sessionId) || bindings.has(sessionId)) return
+    const live = sessions.agentFor(sessionId)
+      ?? (ctx.get('agents') as DurableAgentRegistry | undefined)?.get(sessionId)
+    // Nothing is running on it: the pick needs no renderer until the message
+    // that resolves it, and `bindingFor` builds one then.
+    if (live === undefined || unwound) return
+    const { presentCall } = await compositionFor(sessionId)
+    compositions.delete(sessionId)
+    // The conversation may have moved on while this composed, and a binding
+    // that landed meanwhile is already the chat's output — do not displace it.
+    if (unwound || bySession.has(sessionId)) return
+    bySession.set(sessionId, {
+      chatId: subject.chatId,
+      chatType: subject.chatType,
+      renderer: renderFor(subject.chatId, presentCall),
+    })
+  }
+
+  /**
    * The renderer one chat's output goes through.
    *
    * `cot` shows the process as the platform's own agent messages do — reasoning
@@ -2452,6 +2483,13 @@ export function installBridge(
       }
     }
     await chatSessionPicks.set(value.key, choice.id === derived ? undefined : choice.id)
+    // A turn may already be running on the session this pick names — the desktop
+    // window drives the same one — so attach now rather than waiting for a
+    // message that will not come: its answer belongs in this chat, not only in
+    // the window that started it.
+    await mirrorSwitched(value, choice.id).catch((error: unknown) => {
+      notify(`lark-channel: could not mirror ${choice.id} into ${value.chatId}: ${failureDetail(error)}`)
+    })
     notify(`lark-channel: ${value.key} continues ${choice.id}`)
     return {
       toast: toast('success', choice.id === derived ? TOAST.sessionOwn : TOAST.sessionSwitched),
