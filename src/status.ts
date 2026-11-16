@@ -57,8 +57,28 @@ export function readMeters(
     // A meter that cannot be read is a meter this report does without.
     return {}
   }
+  return metersFromValues(values)
+}
+
+/**
+ * Read token meters out of one projection value map.
+ *
+ * Two surfaces serve these values, in two shapes: the live registry serves the
+ * projection's WIRE value, while the durable `sessionProjectionCache` serves the
+ * folded state, where the same totals sit one level down under `totals`. One
+ * reader accepts both, so `/status` reports the same numbers whether the
+ * conversation is live or merely stored.
+ * @param values - one projection snapshot's values, either shape.
+ * @returns the meters worth showing, each present only when known.
+ */
+export function metersFromValues(values: Record<string, unknown>): SessionMeters {
   const pressure = values.contextPressure as HostContextPressure | undefined
-  const totals = values.tokenUsage as HostTokenUsage | undefined
+  const rawUsage = values.tokenUsage as
+    | (HostTokenUsage & { readonly totals?: HostTokenUsage })
+    | undefined
+  const totals = rawUsage === undefined
+    ? undefined
+    : typeof rawUsage.uncachedInputTokens === 'number' ? rawUsage : rawUsage.totals
   // The title is a projection too; the host may expose it as the folded string
   // or as the row's `{ title }` wrapper, so both shapes are accepted. Neither
   // is read from the log here — this is the snapshot already in hand.

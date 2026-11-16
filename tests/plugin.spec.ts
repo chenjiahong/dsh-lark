@@ -2691,6 +2691,43 @@ describe('dsh-lark-channel', () => {
       await harness.dispose()
     })
 
+    it('reads the stored meters while the conversation is idle', async () => {
+      // The meters are durable too: the host's own session list reads them from
+      // the projection cache by header alone. A channel that only ever asks a
+      // LIVE session reports every idle conversation as having spent nothing,
+      // which is the state `/status` is typed in.
+      const sessionProjectionCache = {
+        cachedSnapshot: (header: { readonly id: string }) => header.id === 'lark-oc_chat_1'
+          ? {
+              asOfSeq: 9,
+              values: {
+                title: '分区恢复',
+                contextPressure: { pressureTokens: 1540, contextWindow: 250_000 },
+                tokenUsage: {
+                  totals: {
+                    uncachedInputTokens: 1200,
+                    outputTokens: 340,
+                    cacheReadTokens: 0,
+                    cacheWriteTokens: 0,
+                  },
+                },
+              },
+            }
+          : undefined,
+      }
+      const harness = await mountChannel({}, { sessionProjectionCache })
+      await harness.fake.emitMessage(fakeMessage({ content: '/status' }))
+      await vi.waitFor(() => { expect(harness.fake.sent).toHaveLength(1) })
+      const card = (harness.fake.sent.at(-1)!.input as { card: object }).card
+      const shown = cardTexts(card).map((text) => text.content).join('\n')
+      expect(shown).toContain('分区恢复')
+      expect(shown).toContain('上下文')
+      expect(shown).toContain('本会话用量')
+      // No agent was opened to answer it.
+      expect(harness.agents.created).toHaveLength(0)
+      await harness.dispose()
+    })
+
     it('answers a bare /permission from the projection, without running a command', async () => {
       const ran: string[] = []
       const commands = {

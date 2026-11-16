@@ -84,7 +84,7 @@ import {
   runModelCommand,
 } from './model.ts'
 import type { CatalogEntry, ModelActionValue } from './model.ts'
-import { readMeters, renderStatusCard, STATUS_COMMAND, statusActionValue } from './status.ts'
+import { metersFromValues, readMeters, renderStatusCard, STATUS_COMMAND, statusActionValue } from './status.ts'
 import type { StatusFields } from './status.ts'
 import { ChatQuestions, QUESTION_TIMEOUT_MS, questionActionValue, shadowQuestionTool } from './questions.ts'
 import { PLAN_TOOL, planReviewQuestion, shadowPlanTool } from './plan.ts'
@@ -226,6 +226,25 @@ interface DurableAgentRegistry extends HostAgentRegistry {
     readonly agentOptions?: HostAgentOptions
     readonly setup?: (agentCtx: Context) => Promise<void>
   }): Promise<HostAgentHandle>
+}
+
+/**
+ * The durable projection cache, as `/status` needs it.
+ *
+ * The host's own session list reads this by header alone — no agent, no fold, no
+ * log read — which is exactly the shape of "what is this conversation, right
+ * now, while nothing is running". Narrowed here the way every other host service
+ * this bridge consumes is.
+ */
+interface DurableProjectionCache {
+  /**
+   * The last folded values stored for one session.
+   * @param header - the session header; only its id is read.
+   * @returns the stored snapshot, or undefined when nothing was cached.
+   */
+  cachedSnapshot(header: { readonly id: string }):
+    | { readonly asOfSeq: number; readonly values: Record<string, unknown> }
+    | undefined
 }
 
 /**
@@ -1423,10 +1442,25 @@ export function installBridge(
     // as the fallback for an agent some other surface published.
     const live = sessions.agentFor(sessionId)
       ?? (ctx.get('agents') as DurableAgentRegistry | undefined)?.get(sessionId)
-    const meters = readMeters(projections(), live?.session)
-    // An idle conversation has no live session to snapshot, and `/status` is
-    // exactly what someone types when nothing is running. The title is durable,
-    // so fold it from the store then — one title read, only on the cold path.
+    let meters = readMeters(projections(), live?.session)
+    // A conversation with no live session still HAS meters — they were folded
+    // into the durable cache, which is what the host's own session list reads
+    // when nothing is running. `/status` is typed precisely in that state, so
+    // the same cache answers here rather than reporting the chat as empty.
+    if (meters.context === undefined && meters.usage === undefined) {
+      try {
+        const cache = ctx.get('sessionProjectionCache') as DurableProjectionCache | undefined
+        const stored = cache?.cachedSnapshot({ id: sessionId })
+        if (stored !== undefined) {
+          const cached = metersFromValues(stored.values)
+          meters = { ...cached, ...meters.title === undefined ? {} : { title: meters.title } }
+        }
+      } catch {
+        // A cache that cannot be read is one this report does without.
+      }
+    }
+    // The title may still be absent from both — a session whose title event has
+    // not been folded. Fold it from the store: one title read, cold path only.
     let title = meters.title
     if (title === undefined) {
       const query = sessionQuery()
