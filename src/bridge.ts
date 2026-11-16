@@ -67,6 +67,7 @@ import { CD_COMMAND, ChatWorkspaces, runWorkspaceCommand, WS_COMMAND } from './w
 import {
   ChatSessionPicks,
   offerSessions,
+  readTitles,
   sessionActionValue,
   SESSIONS_ACTION,
   SESSIONS_COMMAND,
@@ -1405,7 +1406,7 @@ export function installBridge(
   }
 
   /** Everything `/status` reports, read fresh from channel state. */
-  const statusFieldsFor = (subject: ConversationSubject): StatusFields => {
+  const statusFieldsFor = async (subject: ConversationSubject): Promise<StatusFields> => {
     const sessionId = sessionIdOf(subject.key)
     const override = chatModels.routeFor(subject.key)
     const route = override === undefined ? deploymentRoute() : formatRoute(override)
@@ -1413,10 +1414,27 @@ export function installBridge(
     // built yet has spent nothing, and reading its stored log to say so would
     // load a log to report a zero. The title rides the same snapshot, so it
     // costs nothing beyond what the meters already read.
-    const live = (ctx.get('agents') as DurableAgentRegistry | undefined)?.get(sessionId)
+    //
+    // WHOSE live session, though: this channel opens its agents through its own
+    // ladder, and the host registry's publication rules are not ours to rely on
+    // — asking it first reported an actively-driven conversation as empty, which
+    // is how `/status` lost its title and both meters. The channel's own record
+    // is authoritative (see `ConversationSessions.agentFor`); the registry stays
+    // as the fallback for an agent some other surface published.
+    const live = sessions.agentFor(sessionId)
+      ?? (ctx.get('agents') as DurableAgentRegistry | undefined)?.get(sessionId)
     const meters = readMeters(projections(), live?.session)
+    // An idle conversation has no live session to snapshot, and `/status` is
+    // exactly what someone types when nothing is running. The title is durable,
+    // so fold it from the store then — one title read, only on the cold path.
+    let title = meters.title
+    if (title === undefined) {
+      const query = sessionQuery()
+      if (query !== undefined) title = (await readTitles(query, [sessionId], commandSignal())).get(sessionId)
+    }
     return {
       ...meters,
+      ...title === undefined ? {} : { title },
       recent: lastSaidByChat.get(subject.chatId),
       workspace: chatWorkspaces.pathFor(subject.key),
       workspaceIsDefault: chatWorkspaces.isDefault(subject.key),
@@ -1720,7 +1738,7 @@ export function installBridge(
         } else if (channelCommand === SESSIONS_COMMAND) {
           reply = { card: await sessionPicker(subject, msg.content) }
         } else {
-          reply = { card: renderStatusCard({ ...statusFieldsFor(subject), ...presetOf(subject) }, subject) }
+          reply = { card: renderStatusCard({ ...await statusFieldsFor(subject), ...presetOf(subject) }, subject) }
         }
         await port.send(msg.chatId, reply).catch(reportSendFailure)
       } catch (error) {
@@ -2227,7 +2245,7 @@ export function installBridge(
         toast: toast('success', TOAST.refreshed),
         card: {
           type: 'raw',
-          data: renderStatusCard({ ...statusFieldsFor(refresh), ...presetOf(refresh) }, refresh),
+          data: renderStatusCard({ ...await statusFieldsFor(refresh), ...presetOf(refresh) }, refresh),
         },
       }
     }

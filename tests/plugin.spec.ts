@@ -2642,6 +2642,55 @@ describe('dsh-lark-channel', () => {
       await harness.dispose()
     })
 
+    it('reads the live conversation from the channel, not the host registry', async () => {
+      // The host registry publishes the agents it knows about; an agent this
+      // channel opened through its own ladder is not necessarily one of them.
+      // Asking the registry first reported an actively-driven chat as empty,
+      // which is how `/status` lost its title and both meters at once.
+      const sessionProjections = {
+        snapshot: () => ({
+          asOfSeq: 7,
+          values: {
+            title: '分区恢复',
+            tokenUsage: {
+              uncachedInputTokens: 1200,
+              outputTokens: 340,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+            },
+            contextPressure: { projectedTokens: 1540, contextWindow: 250_000 },
+          },
+        }),
+      }
+      const harness = await mountChannel({}, { sessionProjections })
+      await harness.fake.emitMessage(fakeMessage({ content: 'hello' }))
+      await vi.waitFor(() => { expect(harness.agents.created).toHaveLength(1) })
+      // Nothing declares this agent live in the registry, exactly like a host
+      // whose publication rules keep it to itself.
+      await harness.fake.emitMessage(fakeMessage({ content: '/status' }))
+      await vi.waitFor(() => { expect(harness.fake.sent.some((m) => 'card' in m.input)).toBe(true) })
+      const card = (harness.fake.sent.filter((m) => 'card' in m.input).at(-1)!.input as { card: object }).card
+      const shown = cardTexts(card).map((text) => text.content).join('\n')
+      expect(shown).toContain('分区恢复')
+      await harness.dispose()
+    })
+
+    it('folds the stored title when the conversation has no live agent', async () => {
+      // `/status` is what someone types when nothing is running, so the live
+      // snapshot is empty by definition then: the title has to come from the
+      // store, the same read the session picker already does.
+      const { query } = createFakeSessionQuery([
+        { id: 'lark-oc_chat_1', cwd: process.cwd(), createdAt: Date.now() - 60_000, title: '分区恢复' },
+      ])
+      const harness = await mountChannel({}, { sessionQuery: query })
+      await harness.fake.emitMessage(fakeMessage({ content: '/status' }))
+      await vi.waitFor(() => { expect(harness.fake.sent).toHaveLength(1) })
+      const card = (harness.fake.sent.at(-1)!.input as { card: object }).card
+      const shown = cardTexts(card).map((text) => text.content).join('\n')
+      expect(shown).toContain('分区恢复')
+      await harness.dispose()
+    })
+
     it('answers a bare /permission from the projection, without running a command', async () => {
       const ran: string[] = []
       const commands = {
