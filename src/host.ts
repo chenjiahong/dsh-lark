@@ -326,8 +326,26 @@ export interface HostCommands {
    * Run one complete slash-command line. Resolves `undefined` when the syntax
    * or the name does not resolve, which is what distinguishes an unknown
    * command from one that ran and failed.
+   *
+   * The THIRD argument is the submission's attachments, not the signal: the
+   * host signs this `execute(agent, line, submittedAttachments, signal)`, and it
+   * dereferences the fourth unconditionally (`signal.aborted`). A caller that
+   * passed the signal third left the real one `undefined` and the command threw
+   * "Cannot read properties of undefined (reading 'aborted')" before running —
+   * a failed switch with no host message behind it.
+   * @param agent - the agent to run through; commands append to its log.
+   * @param line - the complete line, slash included.
+   * @param submittedAttachments - images and staged file receipts, in order;
+   * empty for a plain invocation. This channel never submits any.
+   * @param signal - cancellation for the caller's wait.
+   * @returns the settled execution, or undefined when nothing resolved.
    */
-  execute(agent: HostAgent, line: string, signal: AbortSignal): Promise<HostCommandExecution | undefined>
+  execute(
+    agent: HostAgent,
+    line: string,
+    submittedAttachments: readonly unknown[],
+    signal: AbortSignal,
+  ): Promise<HostCommandExecution | undefined>
 }
 
 /** The `systemPrompt` assembler, as this plugin's per-agent composition uses it. */

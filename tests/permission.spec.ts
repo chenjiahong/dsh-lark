@@ -299,6 +299,34 @@ describe('what the surfaces after a switch say', () => {
 })
 
 describe('a switch cancelled after the command started', () => {
+  it('passes the host its four arguments, signal in the FOURTH slot', async () => {
+    // The host signs this `execute(agent, line, submittedAttachments, signal)`
+    // and reads the fourth unconditionally (`signal.aborted`). A caller that
+    // put the signal third left the real one undefined, and every switch threw
+    // "Cannot read properties of undefined (reading 'aborted')" before the
+    // command ran. The fake reproduces that signature so the mistake cannot
+    // come back unnoticed.
+    let seen: unknown[] = []
+    const commands = {
+      list: () => [],
+      execute: async (...args: unknown[]) => {
+        seen = args
+        const signal = args[3] as AbortSignal | undefined
+        if (signal === undefined) throw new TypeError("Cannot read properties of undefined (reading 'aborted')")
+        if (signal.aborted) throw signal.reason
+        return { result: { kind: 'success' as const, text: 'switched' } }
+      },
+    } as unknown as HostCommands
+
+    expect(await switchPreset(agent, commands, 'workspace-write', AbortSignal.timeout(1000)))
+      .toEqual({ ok: true, detail: 'switched' })
+    expect(seen).toHaveLength(4)
+    expect(seen[1]).toBe('/permission workspace-write')
+    expect(Array.isArray(seen[2])).toBe(true)
+    expect(seen[2]).toEqual([])
+    expect(seen[3]).toBeInstanceOf(AbortSignal)
+  })
+
   it('rethrows the cancellation instead of reporting a failed switch', async () => {
     // The abort can arrive while the host command is already running — a
     // `/new` or a disposal lands there routinely. Swallowing it into an error
@@ -308,7 +336,7 @@ describe('a switch cancelled after the command started', () => {
     const reason = new Error('the conversation moved on')
     const commands: HostCommands = {
       list: () => [],
-      execute: async (_agent, _line, signal) => {
+      execute: async (_agent, _line, _attachments, signal) => {
         await new Promise((_resolve, reject) => {
           signal?.addEventListener('abort', () => { reject(signal.reason as Error) }, { once: true })
         })
