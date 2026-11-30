@@ -10,7 +10,7 @@ import {
 } from '../src/permission.ts'
 import { approvalCard, permissionCard, settledPermissionCard, statusCard } from '../src/cards.ts'
 import { cardControls, cardTexts } from './harness.ts'
-import type { HostAgent, HostCommands } from '../src/host.ts'
+import type { HostAgent, HostCommands, HostPermissionPresets } from '../src/host.ts'
 
 /** An agent stub; the command runtime is what actually gets driven. */
 const agent = { id: 's1', session: { id: 's1' }, followup: () => {}, cancel: () => {} } as unknown as HostAgent
@@ -73,6 +73,86 @@ describe('reading which preset is in force', () => {
     expect(readPresets(fakeProjections({ permissions: {} }).projections, agent)).toEqual({ available: [] })
     const broken = { snapshot: () => { throw new Error('cache is cold') } }
     expect(readPresets(broken, agent)).toEqual({ available: [] })
+  })
+
+  it('offers the deployment table on a session that publishes only what is in force', () => {
+    // A SEEDED session — the shape the host actually writes at creation — has
+    // no `currentValue`/`options` at all: just the preset in force and the two
+    // knobs it resolves to. Reading only the picker shape left the card empty
+    // and every button gone, on exactly the long-lived sessions a person is
+    // most likely to want to change.
+    const { projections } = fakeProjections({
+      permissions: {
+        preset: 'danger-full-access',
+        sandbox: 'danger-full-access',
+        approval: 'never',
+        seeded: true,
+      },
+    })
+    const table: HostPermissionPresets = {
+      names: ['read-only', 'workspace-write', 'danger-full-access'],
+      resolve: (name: string) => name === 'danger-full-access'
+        ? { sandbox: 'danger-full-access', approval: 'never' }
+        : { sandbox: name, approval: 'on-request' },
+    }
+
+    expect(readPresets(projections, agent, table)).toEqual({
+      current: 'danger-full-access',
+      available: [
+        { value: 'read-only', name: 'read-only', sandbox: 'read-only', approval: 'on-request' },
+        { value: 'workspace-write', name: 'workspace-write', sandbox: 'workspace-write', approval: 'on-request' },
+        {
+          value: 'danger-full-access',
+          name: 'danger-full-access',
+          sandbox: 'danger-full-access',
+          approval: 'never',
+        },
+      ],
+    })
+  })
+
+  it('offers nothing rather than guessing when the table is not composed', () => {
+    // Seeded shape, no table: the preset in force is still known, but there is
+    // no list to offer and inventing one would offer a switch the deployment
+    // may not accept.
+    const { projections } = fakeProjections({
+      permissions: { preset: 'workspace-write', sandbox: 'workspace-write', approval: 'on-request', seeded: true },
+    })
+    expect(readPresets(projections, agent)).toEqual({ current: 'workspace-write', available: [] })
+  })
+
+  it('names the preset by its knobs when the log never named one', () => {
+    // A state with `preset: null` is one no preset was ever chosen for — the
+    // two knobs are the real answer, and the name is whichever table entry
+    // pairs them exactly. Guessing off one knob would print a confident, wrong
+    // name in front of someone about to change their permissions.
+    const { projections } = fakeProjections({
+      permissions: { preset: null, sandbox: 'workspace-write', approval: 'ask', seeded: true },
+    })
+    const table: HostPermissionPresets = {
+      names: ['read-only', 'workspace-write', 'danger-full-access'],
+      resolve: (name: string) => name === 'read-only'
+        ? { sandbox: 'read-only', approval: 'ask' }
+        : name === 'workspace-write'
+          ? { sandbox: 'workspace-write', approval: 'ask' }
+          : { sandbox: 'danger-full-access', approval: 'never' },
+    }
+    expect(readPresets(projections, agent, table).current).toBe('workspace-write')
+  })
+
+  it('names nothing when a knob is unknown or no entry matches', () => {
+    const table: HostPermissionPresets = {
+      names: ['danger-full-access'],
+      resolve: () => ({ sandbox: 'danger-full-access', approval: 'never' }),
+    }
+    const unknown = fakeProjections({
+      permissions: { preset: null, sandbox: null, approval: 'ask', seeded: true },
+    })
+    expect(readPresets(unknown.projections, agent, table).current).toBeUndefined()
+    const unmatched = fakeProjections({
+      permissions: { preset: null, sandbox: 'read-only', approval: 'never', seeded: true },
+    })
+    expect(readPresets(unmatched.projections, agent, table).current).toBeUndefined()
   })
 
   it('keeps what the host published about each preset, and skips what it cannot read', () => {
