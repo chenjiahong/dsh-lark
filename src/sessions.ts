@@ -64,6 +64,15 @@ export interface SessionChoice {
   readonly title?: string | undefined
   /** When the session was created, for the row's relative time. */
   readonly createdAt?: number | undefined
+  /**
+   * When a person last spoke in it, as the durable cache remembers it.
+   *
+   * The coarse cut has to rank by this rather than by creation time: a
+   * conversation opened months ago and used this morning is the one a reader
+   * wants at the top, and ranking by `createdAt` dropped exactly those out of
+   * the window before they were ever described.
+   */
+  readonly recentAt?: number | undefined
   /** Whether an agent is driving it right now — on another surface, usually. */
   readonly live: boolean
   /** Whether this is the conversation's own derived session. */
@@ -126,6 +135,13 @@ const SAID_MIN_CHARS = 4
  * little. What a person recognizes a conversation by is what it has been about
  * lately.
  *
+ * "When it last moved" means the last HUMAN message for the same reason, and
+ * not the newest event of any kind: a log also carries bookkeeping — a
+ * `session/end-seed` written on a maintenance pass, a permission preset, a job
+ * registration — and those can be stamped tens or hundreds of hours after the
+ * last thing anyone said. Dating a row by them floats a silent conversation
+ * above an active one and prints a "2 hours ago" the reader never lived.
+ *
  * Telling a person's message from an injected one needs the event's `source`,
  * which only the raw read carries: the same `user/message` stream holds system
  * prompt snapshots, skill catalogs and job notices, and any of them can be the
@@ -139,21 +155,37 @@ export async function sessionFacts(query: HostSessionQuery, id: string): Promise
   if (query.listEvents === undefined) return { turns: 0 }
   const events = await query.listEvents(id).catch((): readonly HostEventRecord[] => [])
   const turns = events.filter(event => event.type === TURN_START).length
-  // Folded rather than spread: a long session's log runs to tens of thousands
-  // of events, and `Math.max(...events)` passes every one of them as an
-  // argument — which throws before it ever compares anything.
-  const lastActive = events.length === 0
-    ? undefined
-    : events.reduce((latest, event) => (event.time > latest ? event.time : latest), 0)
-  const facts: SessionFacts = { turns, ...lastActive === undefined ? {} : { lastActive } }
   const newest = events.filter(event => event.type === USER_MESSAGE).at(-1)
-  if (newest === undefined || query.readEvent === undefined) return facts
+  // Where the log lends no per-event `source`, the newest event of ANY kind is
+  // the only time there is. Folded rather than spread: a long session's log
+  // runs to tens of thousands of events, and `Math.max(...events)` passes every
+  // one of them as an argument — which throws before it ever compares anything.
+  if (newest === undefined || query.readEvent === undefined) {
+    const coarse = events.length === 0
+      ? undefined
+      : events.reduce((latest, event) => (event.time > latest ? event.time : latest), 0)
+    return { turns, ...coarse === undefined ? {} : { lastActive: coarse } }
+  }
   const window = await query
     .readEvent({ sessionId: id, seq: newest.seq, before: HUMAN_LOOKBACK })
     .catch(() => ({ events: [] as const }))
-  const spoken = [...window.events ?? []]
-    .reverse()
+  const walked = [...window.events ?? []].reverse()
     .filter(event => event.type === USER_MESSAGE && event.data?.source?.kind === HUMAN)
+  // "Recent" in a list of conversations means the one you last spoke in — not
+  // the one whose file was touched last. A log carries bookkeeping events
+  // (`session/end-seed`, permission presets, job registrations) that can land
+  // tens or hundreds of hours after the last thing anyone said, and dating a
+  // row by those puts a silent session above an active one.
+  const lastSpoken = walked.find(event => typeof event.time === 'number')?.time
+  // A window that found no human line (a burst of injected context outran the
+  // lookback) still knows when the session was touched, and being a little
+  // coarse beats being absent — an undated row sinks to its creation time.
+  const coarse = lastSpoken === undefined
+    ? events.reduce((latest, event) => (event.time > latest ? event.time : latest), 0)
+    : undefined
+  const dated = lastSpoken ?? coarse
+  const facts: SessionFacts = { turns, ...dated === undefined ? {} : { lastActive: dated } }
+  const spoken = walked
     .map(event => (event.data?.content ?? [])
       .filter(block => block.type === 'text' && block.text !== undefined)
       .map(block => block.text)
@@ -366,6 +398,65 @@ export interface OfferedSessions {
 }
 
 /**
+ * The durable projection cache, as the coarse cut needs it.
+ *
+ * The host folds `sessionListMetadata.lastPromptAt` for every session it can
+ * read — "latest human-authored prompt time in the folded prefix" — and its own
+ * session list ranks by exactly that (`max(createdAt, lastPromptAt)`). Asking
+ * the same cache is a header lookup, not a log read: no agent, no fold, and no
+ * activation, which is the whole reason the picker can afford to rank by
+ * activity before it decides what to describe.
+ */
+export interface SessionRecently {
+  /**
+   * The last folded values stored for one session.
+   *
+   * `header` must be the session's REAL header, not `{ id }`: the host binds a
+   * stored record to a lifecycle by `version`, `createdAt`, `cwd` and
+   * `isSeeded`, and an id names only a slot. A header stripped to its id
+   * matches nothing and silently yields `undefined` for every session — a
+   * ranking that quietly fell back to creation time.
+   * @param header - the listed session's header.
+   * @returns the stored snapshot, or undefined when nothing was cached.
+   */
+  cachedSnapshot(header: {
+    readonly id: string
+    readonly version?: number
+    readonly createdAt?: number
+    readonly cwd?: string
+    readonly isSeeded?: boolean
+  }):
+    | { readonly asOfSeq: number; readonly values: Record<string, unknown> }
+    | undefined
+}
+
+/**
+ * When a person last spoke in one session, read from the durable cache.
+ *
+ * Absent for a session no prompt ever landed in — and for one the cache has
+ * never folded, which is the same answer: the caller then falls back to
+ * creation time, as it did before.
+ * @param cache - the durable projection cache, when composed.
+ * @param header - the session's own header; the cache matches a lifecycle by it.
+ * @returns the timestamp, or undefined when the cache cannot say.
+ */
+function recentOf(
+  cache: SessionRecently | undefined,
+  header: HostSessionRecord['header'] & { readonly id: string },
+): number | undefined {
+  if (cache === undefined) return undefined
+  try {
+    const stored = cache.cachedSnapshot(header)
+    const metadata = stored?.values.sessionListMetadata as { lastPromptAt?: unknown } | undefined
+    const at = metadata?.lastPromptAt
+    return typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : undefined
+  } catch {
+    // A cache that cannot be read is one this ranking does without.
+    return undefined
+  }
+}
+
+/**
  * The sessions one conversation may continue, newest first.
  *
  * Filtering happens here rather than in the card, because what is offered IS
@@ -375,6 +466,7 @@ export interface OfferedSessions {
  * @param titles - folded titles by session id.
  * @param input - the conversation the picker is for.
  * @param canonical - resolves one path to its canonical form for comparison.
+ * @param recent - the durable cache the activity ranking reads, when composed.
  * @returns the choices to offer, in card order.
  */
 export function sessionChoices(
@@ -382,6 +474,7 @@ export function sessionChoices(
   titles: ReadonlyMap<string, string>,
   input: SessionPickerInput,
   canonical: (path: string) => string,
+  recent?: SessionRecently | undefined,
 ): SessionChoice[] {
   const keyword = input.keyword?.trim().toLowerCase() ?? ''
   const choices = records
@@ -405,12 +498,15 @@ export function sessionChoices(
       return cwd !== undefined && canonical(cwd) !== undefined
     })
     .map((record): SessionChoice => {
-      const id = record.header!.id!
+      const header = record.header!
+      const id = header.id!
       const title = titles.get(id)
+      const recentAt = recentOf(recent, { ...header, id })
       return {
         id,
         ...title === undefined || title === '' ? {} : { title },
         ...record.header?.createdAt === undefined ? {} : { createdAt: record.header.createdAt },
+        ...recentAt === undefined ? {} : { recentAt },
         live: record.live === true,
         own: isOwnSession(id, input.base),
         current: id === input.current,
@@ -419,7 +515,12 @@ export function sessionChoices(
     .filter(choice => keyword === ''
       || (choice.title ?? '').toLowerCase().includes(keyword)
       || choice.id.toLowerCase().includes(keyword))
-  choices.sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0))
+  // Ranked by the newest thing known about each row: when a person last spoke,
+  // falling back to creation time. Creation time alone pushed a conversation
+  // opened months ago and used this morning out of the window before it was ever
+  // described — the ranking was right and the candidates were already gone.
+  const when = (choice: SessionChoice): number => choice.recentAt ?? choice.createdAt ?? 0
+  choices.sort((left, right) => when(right) - when(left))
   return choices
 }
 
@@ -460,6 +561,12 @@ export interface SessionOffer {
   readonly scope: SessionPickerInput
   /** Resolves a path to its canonical form, so a symlinked workspace matches. */
   readonly canonical: (path: string) => string
+  /**
+   * The durable cache the activity ranking reads, when the deployment composes
+   * one. Without it the coarse cut falls back to creation time — the behaviour
+   * this had before — rather than refusing to rank at all.
+   */
+  readonly recent?: SessionRecently | undefined
   /** Cancellation for the reads this makes. */
   readonly signal?: AbortSignal | undefined
   /** Where a listing failure is reported; the picker itself degrades to empty. */
@@ -502,14 +609,16 @@ export async function offerSessions(offer: SessionOffer): Promise<OfferedSession
     return [] as readonly HostSessionRecord[]
   })
   const keyword = scope.keyword?.trim() ?? ''
-  const candidates = sessionChoices(records, new Map(), { ...scope, keyword: '' }, canonical)
+  const candidates = sessionChoices(records, new Map(), { ...scope, keyword: '' }, canonical, offer.recent)
   // A keyword is matched against titles, so the titles have to exist before the
   // filter runs — the reason a keyword used to match nothing but ids. Bounded,
   // because this is a title read per candidate.
   const searched = keyword === ''
     ? new Map<string, string>()
     : await readTitles(query, candidates.slice(0, SEARCH_MAX).map(choice => choice.id), offer.signal)
-  const shortlist = keyword === '' ? candidates : sessionChoices(records, searched, scope, canonical)
+  const shortlist = keyword === ''
+    ? candidates
+    : sessionChoices(records, searched, scope, canonical, offer.recent)
   // Described a few wider than the card shows: describing costs a log read per
   // session, and the corpus can hold hundreds — but a window exactly as wide as
   // the card would leave the card SHORT whenever the "nothing ever happened

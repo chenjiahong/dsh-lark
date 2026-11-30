@@ -72,7 +72,7 @@ import {
   SESSIONS_ACTION,
   SESSIONS_COMMAND,
 } from './sessions.ts'
-import type { OfferedSessions, SessionActionValue } from './sessions.ts'
+import type { OfferedSessions, SessionActionValue, SessionRecently } from './sessions.ts'
 import { ChatEpochs, NEW_COMMAND, runNewCommand } from './epoch.ts'
 import {
   ChatModels,
@@ -239,10 +239,21 @@ interface DurableAgentRegistry extends HostAgentRegistry {
 interface DurableProjectionCache {
   /**
    * The last folded values stored for one session.
-   * @param header - the session header; only its id is read.
+   *
+   * `header` must be the session's whole header: the host matches a stored
+   * record by `version`, `createdAt`, `cwd` and `isSeeded`, and an id names only
+   * a slot. Passing `{ id }` matches nothing and returns undefined for every
+   * session, which reads as "nothing cached" rather than as an error.
+   * @param header - the session's real header.
    * @returns the stored snapshot, or undefined when nothing was cached.
    */
-  cachedSnapshot(header: { readonly id: string }):
+  cachedSnapshot(header: {
+    readonly id: string
+    readonly version?: number
+    readonly createdAt?: number
+    readonly cwd?: string
+    readonly isSeeded?: boolean
+  }):
     | { readonly asOfSeq: number; readonly values: Record<string, unknown> }
     | undefined
 }
@@ -1481,7 +1492,13 @@ export function installBridge(
     if (meters.context === undefined && meters.usage === undefined) {
       try {
         const cache = ctx.get('sessionProjectionCache') as DurableProjectionCache | undefined
-        const stored = cache?.cachedSnapshot({ id: sessionId })
+        // The cache binds a stored record to a lifecycle by the header's
+        // version/createdAt/cwd/isSeeded, so an id alone matches nothing and
+        // silently reports "nothing cached". The corpus listing is where this
+        // channel can read a whole header without opening a log.
+        const found = (await sessionQuery()?.listSessions(commandSignal()).catch(() => []))
+          ?.find(record => record.header?.id === sessionId)?.header
+        const stored = found?.id === undefined ? undefined : cache?.cachedSnapshot({ ...found, id: found.id })
         if (stored !== undefined) {
           const cached = metersFromValues(stored.values)
           meters = { ...cached, ...meters.title === undefined ? {} : { title: meters.title } }
@@ -2609,6 +2626,16 @@ export function installBridge(
   const offeredSessions = async (key: string, keyword = ''): Promise<OfferedSessions> => {
     const query = sessionQuery()
     if (query === undefined) return { rows: [], hidden: 0 }
+    // The durable cache tells the coarse cut when a person last spoke in a
+    // session, by header alone. Without it the window would be cut by creation
+    // time, which drops a months-old conversation used this morning before it
+    // is ever described.
+    let recent: SessionRecently | undefined
+    try {
+      recent = ctx.get('sessionProjectionCache') as SessionRecently | undefined
+    } catch {
+      // No cache composed, or an unreadable one: rank by creation time.
+    }
     return offerSessions({
       query,
       scope: {
@@ -2620,6 +2647,7 @@ export function installBridge(
         ...keyword === '' ? {} : { keyword },
       },
       canonical: path => canonicalPathOf(path) ?? path,
+      ...recent === undefined ? {} : { recent },
       signal: commandSignal(),
       report: notify,
     })

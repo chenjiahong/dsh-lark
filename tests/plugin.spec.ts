@@ -2696,26 +2696,35 @@ describe('dsh-lark-channel', () => {
       // the projection cache by header alone. A channel that only ever asks a
       // LIVE session reports every idle conversation as having spent nothing,
       // which is the state `/status` is typed in.
+      //
+      // The cache is asked with a WHOLE header, not `{ id }`: the host matches a
+      // stored record by version/createdAt/cwd/isSeeded, so the fake insists on
+      // one too — a fake that answers any id cannot catch the id-only call that
+      // made every session look uncached.
       const sessionProjectionCache = {
-        cachedSnapshot: (header: { readonly id: string }) => header.id === 'lark-oc_chat_1'
-          ? {
-              asOfSeq: 9,
-              values: {
-                title: '分区恢复',
-                contextPressure: { pressureTokens: 1540, contextWindow: 250_000 },
-                tokenUsage: {
-                  totals: {
-                    uncachedInputTokens: 1200,
-                    outputTokens: 340,
-                    cacheReadTokens: 0,
-                    cacheWriteTokens: 0,
+        cachedSnapshot: (header: { readonly id: string; readonly createdAt?: number }) =>
+          header.id === 'lark-oc_chat_1' && header.createdAt === 1_700_000_000_000
+            ? {
+                asOfSeq: 9,
+                values: {
+                  title: '分区恢复',
+                  contextPressure: { pressureTokens: 1540, contextWindow: 250_000 },
+                  tokenUsage: {
+                    totals: {
+                      uncachedInputTokens: 1200,
+                      outputTokens: 340,
+                      cacheReadTokens: 0,
+                      cacheWriteTokens: 0,
+                    },
                   },
                 },
-              },
-            }
-          : undefined,
+              }
+            : undefined,
       }
-      const harness = await mountChannel({}, { sessionProjectionCache })
+      const { query } = createFakeSessionQuery([
+        { id: 'lark-oc_chat_1', cwd: '/work', createdAt: 1_700_000_000_000, live: true },
+      ])
+      const harness = await mountChannel({}, { sessionProjectionCache, sessionQuery: query })
       await harness.fake.emitMessage(fakeMessage({ content: '/status' }))
       await vi.waitFor(() => { expect(harness.fake.sent).toHaveLength(1) })
       const card = (harness.fake.sent.at(-1)!.input as { card: object }).card
