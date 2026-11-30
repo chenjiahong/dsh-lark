@@ -447,8 +447,27 @@ export interface HostSettings {
   /**
    * Register a namespace schema; the registration is an effect on the calling
    * fiber. Duplicate namespaces and stored sections the schema rejects fail loud.
+   *
+   * Present through DSH 0.1.6 and gone from 0.1.7 onward, where the seam became
+   * schema-driven and a write addresses the namespace directly through
+   * {@link update}. Callers detect the seam by capability, never by version.
    */
-  register(ns: string, schema: unknown, options?: { base?: unknown }): HostSettingsScope
+  register?(ns: string, schema: unknown, options?: { base?: unknown }): HostSettingsScope
+  /**
+   * Deep-merge one patch into a namespace's user section and persist it
+   * (0.1.7+). The namespace's owning plugin entry must declare the patched
+   * fields as volatile in its own Config schema, which is what makes this the
+   * write half of {@link HostSettingsScope.update} without a scope object.
+   * @param ns - the plugin entry id that owns the section.
+   * @param patch - fields to merge into the stored section.
+   * @returns resolution after durability.
+   */
+  update?(ns: string, patch: object): Promise<unknown>
+  /**
+   * Every form-bearing namespace (0.1.7+), used to read back what a previous
+   * boot stored. Rows carry the namespace and its resolved values.
+   */
+  describe?(): readonly { ns: string; value?: unknown }[]
 }
 
 /**
