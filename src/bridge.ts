@@ -38,6 +38,8 @@ import type {
   HostAgentRegistry,
   HostApprovalOutcome,
   HostApprovalRequest,
+  HostQuestionAnswer,
+  HostQuestionRequest,
   HostDefaultModel,
   HostLlm,
   HostLoader,
@@ -3098,6 +3100,56 @@ export function installBridge(
     if (binding === undefined) return next()
     return askViaCard(binding, request, next)
   }, { prepend: true })
+
+  // Answer a question in the chat BESIDE the surface that owns the agent.
+  //
+  // The host forwards this waterfall to the desktop client through
+  // `remoteEventSource`, which pushes the request onto its `$events` queue and
+  // then WAITS for the client to answer; it calls `next()` only when the client
+  // declines. Registered in arrival order that forwarder sits ahead of this
+  // bridge, so a listener here never runs while the desktop is answering — the
+  // request is not missing, it is behind. `prepend` unshifts this hook to the
+  // front of the chain, which is the only position from which a chat can see a
+  // question the desktop is about to answer.
+  //
+  // `next()` is what keeps the desktop's own card: it runs the rest of the
+  // chain, including that forwarder. Racing it against the chat card is what
+  // makes whichever surface a person reaches first decide — the tool call is
+  // answered once, and the surface that lost sees its card go cold.
+  const answerBesideDesktop = async (
+    request: HostQuestionRequest,
+    next: () => Promise<HostQuestionAnswer>,
+  ): Promise<HostQuestionAnswer> => {
+    const sessionId = request.agent?.session.id
+    const chats = sessionId === undefined ? [] : chatSessionPicks.keysPicking(sessionId)
+    const asked = request.questions ?? []
+    // No chat to draw in, or nothing to ask: the desktop keeps it to itself.
+    if (sessionId === undefined || chats.length === 0 || asked.length === 0) return next()
+    if (request.signal?.aborted === true) return next()
+
+    const chatId = chats[0]!
+    const viaChat = (async (): Promise<HostQuestionAnswer> => {
+      const answers: QuestionAnswer[] = []
+      for (const question of asked) {
+        answers.push(await questions.ask({
+          sessionId,
+          chatId,
+          question: {
+            id: question.id,
+            question: question.question,
+            ...question.header === undefined ? {} : { header: question.header },
+            ...question.options === undefined ? {} : { options: question.options },
+            ...question.multiSelect === undefined ? {} : { multiSelect: question.multiSelect },
+          },
+          ...request.signal === undefined ? {} : { signal: request.signal },
+        }))
+      }
+      return { answers }
+    })()
+    return Promise.race([viaChat, next()])
+  }
+
+  ctx.on('user-questions/request', answerBesideDesktop, { global: true, prepend: true })
 
   // Owned live state unwinds with the fiber: agents down, open questions
   // closed, open streaming cards settled. The session store owns the agents, so

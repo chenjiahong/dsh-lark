@@ -207,6 +207,15 @@ export interface HostAgent {
    * the session log, and the log takes one writer.
    */
   runMaintenance?<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T>
+  /**
+   * The agent's own scoped Cordis context, when the host exposes one.
+   *
+   * A listener that must receive a `scopeTarget(agent, agent)` dispatch has to
+   * be registered under this context: one registered on the bridge's own
+   * context is filtered out of that dispatch. Optional because the contract
+   * reaches this plugin as an object rather than a dependency range.
+   */
+  readonly ctx?: Context
 }
 
 /** An owned agent plus its teardown capability, from `agents.create()`. */
@@ -782,5 +791,61 @@ declare module '@deepseek-ai/cordis' {
       request: HostApprovalRequest,
       next: () => Promise<HostApprovalOutcome>,
     ): Promise<HostApprovalOutcome>
+    /**
+     * One agent was published — created here, resumed from a stored session, or
+     * by another surface entirely.
+     *
+     * The host documents `agent.ctx` as available "in an `agent/created`
+     * listener", and it is the only announcement an adopted agent gets.
+     */
+    'agent/created'(payload: {
+      readonly agent: HostAgent
+      /** That agent's own scoped context, when the host passes it here. */
+      readonly agentCtx?: Context
+      /** Why the lifecycle began; `startup` is a seeded create, `resume` a load. */
+      readonly source?: string
+    }): void
+    /**
+     * The question `ask_user_question` asks, offered to every answerer in turn.
+     *
+     * The host's own tool dispatches this waterfall: the first answerer that
+     * answers settles the tool call. The desktop client answers it by forwarding
+     * the request over `$events`, so a listener on this event sees the question
+     * the desktop is about to answer — provided it is registered with
+     * `{ prepend: true }`, because that forwarder otherwise sits ahead of it and
+     * holds the chain until the desktop answers.
+     *
+     * `next()` runs the remaining answerers, which is what keeps the desktop's
+     * own card alive; a listener that returns its own answer instead pre-empts
+     * it. `bridge.ts` races the two so either surface may answer.
+     */
+    'user-questions/request'(
+      request: HostQuestionRequest,
+      next: () => Promise<HostQuestionAnswer>,
+    ): Promise<HostQuestionAnswer>
   }
+}
+
+/** One question as the host's `ask_user_question` publishes it to answerers. */
+export interface HostQuestionRequest {
+  /** The live agent that asked; absent when nothing owns the question. */
+  readonly agent?: HostAgent
+  /** Withdrawal; a late answer to an aborted request is discarded. */
+  readonly signal?: AbortSignal
+  readonly questions: readonly {
+    readonly id: string
+    readonly question: string
+    readonly header?: string | undefined
+    readonly options?: readonly { readonly label: string; readonly description?: string | undefined }[] | undefined
+    readonly multiSelect?: boolean | undefined
+  }[]
+}
+
+/** The answer batch the seam accepts: one item per question, each naming its id. */
+export interface HostQuestionAnswer {
+  readonly answers: readonly {
+    readonly id: string
+    readonly selected: readonly string[]
+    readonly custom?: string | undefined
+  }[]
 }
