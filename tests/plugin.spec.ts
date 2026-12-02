@@ -163,6 +163,36 @@ describe('dsh-lark-channel', () => {
     await harness.dispose()
   })
 
+  it('binds a pinned chat at startup, so a desktop turn reaches it without a message', async () => {
+    // `bySession` dies with the process and is rebuilt by an inbound message or
+    // a `/sessions` pick. `session/event` drops every event whose session has no
+    // binding, so after a restart a turn started in the desktop window ran to
+    // completion with the chat hearing nothing — until someone happened to speak
+    // in the chat. A `chatSessions` entry already says which chat continues which
+    // session, so the binding can be rebuilt without waiting.
+    const sessionId = 'session-8469155b-2d1c-46ca-aa30-223f4f949957'
+    const harness = await mountChannel({ chatSessions: { oc_pinned: sessionId }, showProcess: false })
+    // The session exists and is live — the desktop app opened it, not this chat.
+    const agent = harness.agents.declareLive(sessionId)
+
+    // Wait for the startup binding to be reported, then emit a turn as the
+    // desktop would: no message ever reached this chat.
+    await vi.waitFor(() => {
+      expect(harness.notices.some(line => line.includes('is bound to'))).toBe(true)
+    }, { timeout: 3000 })
+    harness.ctx.emit('session/event', agent.session, {
+      type: 'assistant/message',
+      data: { turn: 1, message: { content: [{ type: 'text', text: '桌面端说的话' }] } },
+    })
+    harness.ctx.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+    await vi.waitFor(() => {
+      const marks = harness.fake.sent.map(entry => (entry.input as { markdown?: string }).markdown ?? '')
+      expect(marks.join('\n')).toContain('桌面端说的话')
+    })
+    await harness.dispose()
+  })
+
   it('sends committed assistant text back to its chat only', async () => {
     const harness = await mountChannel({ showProcess: false })
     await harness.fake.emitMessage(fakeMessage())

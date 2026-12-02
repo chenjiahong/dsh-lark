@@ -1320,6 +1320,55 @@ export function installBridge(
     })
   }
 
+  /**
+   * Bind every pinned chat at startup, so a desktop turn reaches it too.
+   *
+   * `bySession` is filled by an inbound message or a `/sessions` pick, and it
+   * dies with the process. After a restart the channel therefore knows nothing
+   * about a chat until that chat speaks again — and `session/event` drops every
+   * event whose session has no binding, so a turn started in the desktop window
+   * ran to completion with the chat hearing nothing. `/status` and `/permission`
+   * read the same map, which is why those answered "no conversation" until a
+   * message rebuilt it.
+   *
+   * A `chatSessions` entry is the operator saying "this chat belongs to that
+   * session", which is exactly the fact a binding records. Rebuilding them at
+   * startup needs no guess: each key IS the chat id, and each value names the
+   * session it continues.
+   * @returns nothing; a chat that cannot be bound is reported and skipped.
+   */
+  const bindPinnedChats = async (): Promise<void> => {
+    const pinned = new Map<string, string>()
+    for (const chatId of Object.keys(config.chatSessions ?? {})) {
+      const sessionId = chatSessionPicks.pickFor(chatId)
+      if (sessionId !== undefined) pinned.set(sessionId, chatId)
+    }
+    for (const [sessionId, chatId] of pinned) {
+      if (unwound) return
+      if (bySession.has(sessionId)) continue
+      try {
+        const { presentCall } = await compositionFor(sessionId)
+        compositions.delete(sessionId)
+        // Disposal or an inbound message may have landed while this composed.
+        // Either way this entry is no longer this pass's to write — but the
+        // remaining pinned chats still are, so skip rather than abandon them.
+        if (unwound) return
+        if (bySession.has(sessionId)) continue
+        bySession.set(sessionId, {
+          chatId,
+          // A pinned chat is a direct conversation in this deployment's terms:
+          // it is the one the operator named, and approval/ask authorization
+          // reads the chat kind to decide who may answer.
+          chatType: 'p2p',
+          renderer: renderFor(chatId, presentCall),
+        })
+        notify(`lark-channel: chat ${chatId} is bound to ${sessionId} again`)
+      } catch (error) {
+        notify(`lark-channel: could not bind chat ${chatId} to ${sessionId} at startup: ${failureDetail(error)}`)
+      }
+    }
+  }
+
   /** Mark a message as being worked on. Best-effort: the app may lack the scope. */
   let panelPublished = false
 
@@ -3180,10 +3229,15 @@ export function installBridge(
 
   // Registered last so disposal disconnects the transport first.
   ctx.effect(() => {
-    port.connect().catch((error: unknown) => {
-      notify(`lark-channel: connect failed: ${failureDetail(error)}`)
-      ctx.logger.error('lark channel connect failed: %s', error)
-    })
+    port
+      .connect()
+      // A pinned chat is bound AFTER the transport is up: binding composes the
+      // agent's world, and a failure there must not take the connection with it.
+      .then(() => bindPinnedChats())
+      .catch((error: unknown) => {
+        notify(`lark-channel: connect failed: ${failureDetail(error)}`)
+        ctx.logger.error('lark channel connect failed: %s', error)
+      })
     return () => port.disconnect().catch(reportSendFailure)
   }, 'lark:connect')
 }
